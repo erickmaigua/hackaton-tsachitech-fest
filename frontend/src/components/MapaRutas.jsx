@@ -10,7 +10,8 @@ import {
   useMapEvents
 } from 'react-leaflet';
 import L from 'leaflet';
-import { io } from 'socket.io-client';
+import { apiUrl, mediaUrl } from '../config/api';
+import { crearSocket } from '../config/socket';
 
 // Centro de Santo Domingo de los Tsáchilas, Ecuador
 const CENTRO_SD = { lat: -0.2537, lng: -79.1719 };
@@ -22,6 +23,14 @@ const ETIQUETAS_TIPO = {
   deslave: 'Deslave',
   otro: 'Otro incidente'
 };
+
+const OPCIONES_INCIDENTE = [
+  { id: 'inundacion', etiqueta: 'Inundación', icono: '🌊' },
+  { id: 'socavon', etiqueta: 'Socavón', icono: '⚠️' },
+  { id: 'bloqueo', etiqueta: 'Bloqueo', icono: '🚧' },
+  { id: 'deslave', etiqueta: 'Deslave', icono: '⛰️' },
+  { id: 'otro', etiqueta: 'Otro', icono: '📍' }
+];
 
 // Ícono verde para los puntos seguros
 const iconoPuntoSeguro = L.divIcon({
@@ -149,6 +158,14 @@ export default function MapaRutas() {
   const [puntosCriticos, setPuntosCriticos] = useState([]);
   const [destinoSeleccionado, setDestinoSeleccionado] = useState('auto');
 
+  // Filtros rápidos de capas y estado de conexión en vivo
+  const [verSeguros, setVerSeguros] = useState(true);
+  const [verSocavones, setVerSocavones] = useState(true);
+  const [verInundables, setVerInundables] = useState(true);
+  const [verReportes, setVerReportes] = useState(true);
+  const [socketConectado, setSocketConectado] = useState(false);
+  const [mostrarGuia, setMostrarGuia] = useState(true);
+
   // Estado de la ruta segura dibujada
   const [rutaData, setRutaData] = useState(null);
   const [rutaVersion, setRutaVersion] = useState(0);
@@ -240,9 +257,9 @@ export default function MapaRutas() {
     async function cargarDatosIniciales() {
       try {
         const [respReportes, respPuntos, respCriticos] = await Promise.all([
-          fetch('/api/reportes', { signal: controller.signal }),
-          fetch('/api/puntos-seguros', { signal: controller.signal }),
-          fetch('/api/puntos-criticos', { signal: controller.signal })
+          fetch(apiUrl('/api/reportes'), { signal: controller.signal }),
+          fetch(apiUrl('/api/puntos-seguros'), { signal: controller.signal }),
+          fetch(apiUrl('/api/puntos-criticos'), { signal: controller.signal })
         ]);
         if (!montadoRef.current) return;
         if (respReportes.ok) {
@@ -272,13 +289,14 @@ export default function MapaRutas() {
 
       setCalculandoRuta(true);
       setErrorRuta('');
+      setMostrarGuia(false);
       try {
         const payload = { origen };
         if (destinoActual && destinoActual !== 'auto') {
           payload.destinoId = Number(destinoActual);
         }
 
-        const resp = await fetch('/api/ruta', {
+        const resp = await fetch(apiUrl('/api/ruta'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
@@ -319,7 +337,14 @@ export default function MapaRutas() {
 
   // Conexión Socket.IO para recibir nuevos reportes en vivo y recalcular ruta
   useEffect(() => {
-    const socket = io();
+    const socket = crearSocket();
+
+    socket.on('connect', () => {
+      if (montadoRef.current) setSocketConectado(true);
+    });
+    socket.on('disconnect', () => {
+      if (montadoRef.current) setSocketConectado(false);
+    });
 
     socket.on('nuevo_reporte', (reporteNuevo) => {
       setReportes((prev) => {
@@ -373,7 +398,7 @@ export default function MapaRutas() {
         formData.append('foto', foto);
       }
 
-      const resp = await fetch('/api/reportes', {
+      const resp = await fetch(apiUrl('/api/reportes'), {
         method: 'POST',
         body: formData
       });
@@ -391,10 +416,10 @@ export default function MapaRutas() {
 
   return (
     <div className="mapa-vista">
-      {/* Barra superior compacta de destino seguro y ubicación */}
+      {/* Barra superior compacta de destino seguro, GPS y estado en vivo */}
       <div className="barra-destino">
         <label htmlFor="selector-destino" className="barra-destino-label">
-          Destino seguro:
+          Destino:
         </label>
         <select
           id="selector-destino"
@@ -415,19 +440,76 @@ export default function MapaRutas() {
             </option>
           ))}
         </select>
+
         <button
           type="button"
           className="btn-gps"
           title="Volver a mi ubicación GPS"
           onClick={() => pedirUbicacionGPS(true)}
         >
-          Mi GPS
+          📍 GPS
+        </button>
+
+        <span
+          className={`mapa-estado-vivo ${socketConectado ? 'online' : 'offline'}`}
+          title={socketConectado ? 'Conectado en tiempo real' : 'Sin conexión en tiempo real'}
+        >
+          <i aria-hidden="true" />
+          {socketConectado ? 'En vivo' : 'Offline'}
+        </span>
+      </div>
+
+      {/* Filtros táctiles de capas del mapa (1 a 1 con los marcadores) */}
+      <div className="mapa-filtros" aria-label="Filtros de marcadores del mapa">
+        <button
+          type="button"
+          className={`filtro-chip ${verSeguros ? 'activo chip-seguro' : ''}`}
+          onClick={() => setVerSeguros((v) => !v)}
+        >
+          <i className="leyenda-dot dot-seguro" /> Seguros ({puntosSeguros.length})
+        </button>
+        <button
+          type="button"
+          className={`filtro-chip ${verSocavones ? 'activo chip-critico' : ''}`}
+          onClick={() => setVerSocavones((v) => !v)}
+        >
+          <i className="leyenda-dot dot-socavon" /> Socavones (
+          {puntosCriticos.filter((p) => p.tipo === 'socavon').length})
+        </button>
+        <button
+          type="button"
+          className={`filtro-chip ${verInundables ? 'activo chip-inundable' : ''}`}
+          onClick={() => setVerInundables((v) => !v)}
+        >
+          <i className="leyenda-dot dot-inundacion" /> Inundables (
+          {puntosCriticos.filter((p) => p.tipo !== 'socavon').length})
+        </button>
+        <button
+          type="button"
+          className={`filtro-chip ${verReportes ? 'activo chip-reporte' : ''}`}
+          onClick={() => setVerReportes((v) => !v)}
+        >
+          <i className="leyenda-dot dot-reporte" /> Reportes 24h ({reportes.length})
         </button>
       </div>
 
       {banner && (
         <div className={`banner-alerta ${banner.tipo}`} role="status">
           {banner.texto}
+        </div>
+      )}
+
+      {mostrarGuia && !rutaData && !errorRuta && !banner && (
+        <div className="mapa-guia">
+          <span>Toca cualquier calle para mover tu punto azul y presiona «Ruta segura».</span>
+          <button
+            type="button"
+            className="mapa-guia-cerrar"
+            onClick={() => setMostrarGuia(false)}
+            aria-label="Cerrar sugerencia"
+          >
+            ✕
+          </button>
         </div>
       )}
 
@@ -473,109 +555,120 @@ export default function MapaRutas() {
           </CircleMarker>
 
           {/* Puntos seguros en verde */}
-          {puntosSeguros.map((punto) => (
-            <Marker
-              key={`seguro-${punto.id}`}
-              position={[punto.lat, punto.lng]}
-              icon={iconoPuntoSeguro}
-            >
-              <Popup>
-                <div className="popup-seguro">
-                  <strong>{punto.nombre}</strong>
-                  <div style={{ color: '#15803d', fontWeight: 600, margin: '2px 0 6px' }}>
-                    Punto seguro
+          {verSeguros &&
+            puntosSeguros.map((punto) => (
+              <Marker
+                key={`seguro-${punto.id}`}
+                position={[punto.lat, punto.lng]}
+                icon={iconoPuntoSeguro}
+              >
+                <Popup>
+                  <div className="popup-seguro">
+                    <strong>{punto.nombre}</strong>
+                    {punto.sector && (
+                      <div className="popup-hora" style={{ marginTop: 2 }}>
+                        {punto.sector}
+                      </div>
+                    )}
+                    <div style={{ color: '#15803d', fontWeight: 600, margin: '4px 0 6px' }}>
+                      {punto.tipo || 'Punto seguro'}
+                    </div>
+                    <button
+                      type="button"
+                      className="btn-popup-ruta"
+                      onClick={() => {
+                        setDestinoSeleccionado(String(punto.id));
+                        calcularRuta(ubicacion, false, String(punto.id));
+                      }}
+                    >
+                      Calcular ruta hasta aquí
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    className="btn-popup-ruta"
-                    onClick={() => {
-                      setDestinoSeleccionado(String(punto.id));
-                      calcularRuta(ubicacion, false, String(punto.id));
-                    }}
-                  >
-                    Calcular ruta hasta aquí
-                  </button>
-                </div>
-              </Popup>
-            </Marker>
-          ))}
+                </Popup>
+              </Marker>
+            ))}
 
           {/* Puntos críticos documentados (socavones e inundaciones registradas) */}
-          {puntosCriticos.map((punto) => (
-            <Marker
-              key={`critico-${punto.id}`}
-              position={[punto.lat, punto.lng]}
-              icon={punto.tipo === 'socavon' ? iconoSocavon : iconoInundacionCritica}
-            >
-              <Popup>
-                <div className="popup-reporte">
-                  <div className="popup-titulo">{punto.nombre}</div>
-                  <div className="popup-badges">
-                    <span className="badge badge-documentado">
-                      {ETIQUETAS_TIPO[punto.tipo] || punto.tipo} documentado
-                    </span>
-                    {punto.gravedad && (
-                      <span className={`badge badge-${punto.gravedad}`}>
-                        Riesgo {punto.gravedad}
+          {puntosCriticos
+            .filter((punto) =>
+              punto.tipo === 'socavon' ? verSocavones : verInundables
+            )
+            .map((punto) => (
+              <Marker
+                key={`critico-${punto.id}`}
+                position={[punto.lat, punto.lng]}
+                icon={punto.tipo === 'socavon' ? iconoSocavon : iconoInundacionCritica}
+              >
+                <Popup>
+                  <div className="popup-reporte">
+                    <div className="popup-titulo">{punto.nombre}</div>
+                    <div className="popup-badges">
+                      <span className="badge badge-documentado">
+                        {ETIQUETAS_TIPO[punto.tipo] || punto.tipo} documentado
                       </span>
-                    )}
-                  </div>
-                  {punto.sector && (
-                    <div className="popup-hora" style={{ marginBottom: 4 }}>
-                      Sector: {punto.sector}
+                      {punto.gravedad && (
+                        <span className={`badge badge-${punto.gravedad}`}>
+                          Riesgo {punto.gravedad}
+                        </span>
+                      )}
                     </div>
-                  )}
-                  <p className="popup-desc">{punto.descripcion}</p>
-                  <div className="popup-hora">
-                    Registro: {punto.fecha_registro} · Fuente:{' '}
-                    {punto.url ? (
-                      <a href={punto.url} target="_blank" rel="noreferrer">
-                        {punto.fuente} ↗
-                      </a>
-                    ) : (
-                      punto.fuente
+                    {punto.sector && (
+                      <div className="popup-hora" style={{ marginBottom: 4 }}>
+                        Sector: {punto.sector}
+                      </div>
                     )}
+                    <p className="popup-desc">{punto.descripcion}</p>
+                    <div className="popup-hora">
+                      Registro: {punto.fecha_registro} · Fuente:{' '}
+                      {punto.url ? (
+                        <a href={punto.url} target="_blank" rel="noreferrer">
+                          {punto.fuente} ↗
+                        </a>
+                      ) : (
+                        punto.fuente
+                      )}
+                    </div>
                   </div>
-                </div>
-              </Popup>
-            </Marker>
-          ))}
+                </Popup>
+              </Marker>
+            ))}
 
           {/* Reportes ciudadanos en rojo */}
-          {reportes.map((rep) => (
-            <CircleMarker
-              key={`reporte-${rep.id}`}
-              center={[rep.lat, rep.lng]}
-              pathOptions={estiloReporte(rep.gravedad)}
-            >
-              <Popup>
-                <div className="popup-reporte">
-                  {rep.foto && (
-                    <img src={rep.foto} alt={`Foto de ${rep.tipo}`} loading="lazy" />
-                  )}
-                  <div className="popup-titulo">
-                    {ETIQUETAS_TIPO[rep.tipo] || rep.tipo}
-                  </div>
-                  <div className="popup-badges">
-                    <span
-                      className={`badge ${
-                        rep.verificado ? 'badge-verificado' : 'badge-pendiente'
-                      }`}
-                    >
-                      {rep.verificado ? 'Verificado por IA' : 'Sin verificar'}
-                    </span>
-                    {rep.gravedad && (
-                      <span className={`badge badge-${rep.gravedad}`}>
-                        Gravedad {rep.gravedad}
-                      </span>
+          {verReportes &&
+            reportes.map((rep) => (
+              <CircleMarker
+                key={`reporte-${rep.id}`}
+                center={[rep.lat, rep.lng]}
+                pathOptions={estiloReporte(rep.gravedad)}
+              >
+                <Popup>
+                  <div className="popup-reporte">
+                    {rep.foto && (
+                      <img src={mediaUrl(rep.foto)} alt={`Foto de ${rep.tipo}`} loading="lazy" />
                     )}
+                    <div className="popup-titulo">
+                      {ETIQUETAS_TIPO[rep.tipo] || rep.tipo}
+                    </div>
+                    <div className="popup-badges">
+                      <span
+                        className={`badge ${
+                          rep.verificado ? 'badge-verificado' : 'badge-pendiente'
+                        }`}
+                      >
+                        {rep.verificado ? 'Verificado por IA' : 'Sin verificar'}
+                      </span>
+                      {rep.gravedad && (
+                        <span className={`badge badge-${rep.gravedad}`}>
+                          Gravedad {rep.gravedad}
+                        </span>
+                      )}
+                    </div>
+                    {rep.descripcion && <p className="popup-desc">{rep.descripcion}</p>}
+                    <div className="popup-hora">Reportado: {formatearHora(rep.fecha)}</div>
                   </div>
-                  {rep.descripcion && <p className="popup-desc">{rep.descripcion}</p>}
-                  <div className="popup-hora">Reportado: {formatearHora(rep.fecha)}</div>
-                </div>
-              </Popup>
-            </CircleMarker>
-          ))}
+                </Popup>
+              </CircleMarker>
+            ))}
 
           {/* Ruta segura real dibujada por calles en azul */}
           {rutaData?.ruta && (
@@ -635,22 +728,6 @@ export default function MapaRutas() {
         </div>
       )}
 
-      {/* Leyenda rápida de marcadores */}
-      <div className="leyenda-mapa" aria-label="Leyenda del mapa">
-        <span>
-          <i className="leyenda-dot dot-seguro" /> Punto seguro
-        </span>
-        <span>
-          <i className="leyenda-dot dot-socavon" /> Socavón
-        </span>
-        <span>
-          <i className="leyenda-dot dot-inundacion" /> Zona inundable
-        </span>
-        <span>
-          <i className="leyenda-dot dot-reporte" /> Reporte en vivo
-        </span>
-      </div>
-
       {/* Botones principales */}
       <div className="barra-acciones">
         <button
@@ -658,7 +735,7 @@ export default function MapaRutas() {
           className="btn btn-reportar"
           onClick={() => setModalAbierto(true)}
         >
-          Reportar aquí
+          🚨 Reportar aquí
         </button>
         <button
           type="button"
@@ -666,16 +743,16 @@ export default function MapaRutas() {
           disabled={calculandoRuta}
           onClick={() => calcularRuta(ubicacion, false)}
         >
-          {calculandoRuta ? 'Calculando...' : 'Ruta segura'}
+          {calculandoRuta ? 'Calculando...' : '🧭 Ruta segura'}
         </button>
       </div>
 
-      {/* Modal para crear reporte con foto */}
+      {/* Modal para crear reporte con foto y botones táctiles de tipo */}
       {modalAbierto && (
         <div className="modal-fondo" onClick={cerrarModal}>
           <div className="modal-caja" onClick={(e) => e.stopPropagation()}>
             <div className="modal-titulo">
-              <h2>Nuevo reporte</h2>
+              <h2>Reportar incidente en este punto</h2>
               <button type="button" className="btn-cerrar-sm" onClick={cerrarModal}>
                 ✕
               </button>
@@ -683,32 +760,36 @@ export default function MapaRutas() {
 
             <form onSubmit={enviarReporte}>
               <div className="campo">
-                <label htmlFor="tipo-reporte">Tipo de incidente</label>
-                <select
-                  id="tipo-reporte"
-                  value={tipo}
-                  onChange={(e) => setTipo(e.target.value)}
-                >
-                  <option value="inundacion">Inundación</option>
-                  <option value="socavon">Socavón</option>
-                  <option value="bloqueo">Bloqueo de vía</option>
-                  <option value="deslave">Deslave</option>
-                  <option value="otro">Otro</option>
-                </select>
+                <label>Tipo de incidente</label>
+                <div className="tipo-grid" role="radiogroup" aria-label="Tipo de incidente">
+                  {OPCIONES_INCIDENTE.map((op) => (
+                    <button
+                      key={op.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={tipo === op.id}
+                      className={`tipo-opcion ${tipo === op.id ? 'activo' : ''}`}
+                      onClick={() => setTipo(op.id)}
+                    >
+                      <span>{op.icono}</span>
+                      <span>{op.etiqueta}</span>
+                    </button>
+                  ))}
+                </div>
               </div>
 
               <div className="campo">
-                <label htmlFor="desc-reporte">Descripción</label>
+                <label htmlFor="desc-reporte">Descripción breve</label>
                 <textarea
                   id="desc-reporte"
-                  placeholder="Ej. Agua hasta la rodilla en la Av. Tsáchila..."
+                  placeholder="Ej. Agua hasta la rodilla o socavón en la Av. Esmeraldas..."
                   value={descripcion}
                   onChange={(e) => setDescripcion(e.target.value)}
                 />
               </div>
 
               <div className="campo">
-                <label htmlFor="foto-reporte">Foto (abre la cámara en celular)</label>
+                <label htmlFor="foto-reporte">Foto del incidente (abre la cámara en celular)</label>
                 <input
                   id="foto-reporte"
                   type="file"
@@ -726,7 +807,7 @@ export default function MapaRutas() {
               </div>
 
               <p className="coords-hint">
-                Ubicación: {ubicacion.lat.toFixed(5)}, {ubicacion.lng.toFixed(5)}
+                Coordenadas del reporte: {ubicacion.lat.toFixed(5)}, {ubicacion.lng.toFixed(5)}
               </p>
 
               <div className="modal-acciones">
