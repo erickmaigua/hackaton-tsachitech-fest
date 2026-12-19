@@ -9,3 +9,26 @@ services:
     envVars:
       - key: NODE_ENV
         value: production
+      - key: NODE_VERSION
+        value: "22"
+      # Valores secretos: configurarlos en el panel de Render (no se versionan).
+      - key: CORS_ORIGINS
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: SUPABASE_STORAGE_BUCKET
+        value: rutasegura-reportes
+      - key: IA_API_KEY
+        sync: false
+      - key: IA_API_URL
+        value: https://api.openai.com/v1/chat/completions
+      - key: IA_MODELO
+        value: gpt-4o-mini
+      - key: ORS_API_KEY
+        sync: false
+      - key: N8N_WEBHOOK_REPORTE
+        sync: false

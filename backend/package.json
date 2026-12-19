@@ -19,7 +19,9 @@
     "express-rate-limit": "^7.5.0",
     "multer": "^2.5.0",
     "pg": "^8.13.1",
-    "rutasegura-sd": "file:..",
     "socket.io": "^4.8.1"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }

@@ -1,4 +1,12 @@
-﻿node_modules/
+node_modules/
 dist/
 .env
 *.log
+
+# Datos locales generados en ejecución (no versionar)
+backend/data/*.db
+backend/data/*.db-shm
+backend/data/*.db-wal
+backend/data/*.phase2-test-backup
+backend/uploads/*
+!backend/uploads/.gitkeep

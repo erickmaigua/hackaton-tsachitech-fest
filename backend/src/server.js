@@ -1,3 +1,5 @@
+// Carga variables de entorno (proceso > backend/.env > .env raíz) antes que cualquier módulo.
+require('./env');
 const fs = require('fs');
 const http = require('http');
 const path = require('path');
@@ -5,18 +7,19 @@ const express = require('express');
 const cors = require('cors');
 const multer = require('multer');
 const { Server } = require('socket.io');
-const dotenv = require('dotenv');
 const rateLimit = require('express-rate-limit');
 
-// Carga variables de entorno desde la raíz del repo y/o backend/.env
-dotenv.config({ path: path.resolve(__dirname, '../../.env') });
-dotenv.config({ path: path.resolve(__dirname, '../.env'), override: true });
-
 const db = require('./db');
-const { analizarFoto } = require('./ia');
+const { analizarImagen } = require('./ia');
 const simuladorRouter = require('./modulos/simulador');
 const verificadorRouter = require('./modulos/verificador');
-const { savePhoto, UPLOADS_DIR, MIME_EXTENSIONS } = require('./storage');
+const {
+  savePhoto,
+  resolvePhotoUrl,
+  detectarMimeImagen,
+  UPLOADS_DIR,
+  MIME_EXTENSIONS
+} = require('./storage');
 
 const PORT = Number(process.env.PORT) || 3000;
 const PUNTOS_SEGUROS_PATH = path.resolve(__dirname, '../data/puntos-seguros.json');
@@ -60,6 +63,15 @@ app.use('/api', rateLimit({
   legacyHeaders: false
 }));
 
+// Límite más estricto para las rutas que consumen IA o almacenamiento (cuestan dinero/CPU).
+const limiteCostoso = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: Number(process.env.RATE_LIMIT_IA_MAX || 60),
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { error: 'Demasiadas solicitudes. Espera unos minutos e inténtalo de nuevo.' }
+});
+
 app.get('/health', async (_req, res) => {
   try {
     const database = await db.healthcheck();
@@ -84,6 +96,33 @@ const upload = multer({
 
 const TIPOS_VALIDOS = new Set(['inundacion', 'socavon', 'bloqueo', 'deslave', 'otro']);
 const GRAVEDADES_VALIDAS = new Set(['baja', 'media', 'alta']);
+const DESCRIPCION_MAX = 1000;
+
+function normalizarTipo(valor) {
+  const tipo = String(valor || 'otro').toLowerCase().trim();
+  return TIPOS_VALIDOS.has(tipo) ? tipo : 'otro';
+}
+
+function coordenadasValidas(lat, lng) {
+  return Number.isFinite(lat) && Number.isFinite(lng) &&
+    lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180;
+}
+
+// Valida el contenido real del archivo subido (no solo el MIME que declara el cliente).
+function validarFotoSubida(file) {
+  if (!file) return null;
+  const mime = detectarMimeImagen(file.buffer);
+  if (!mime) {
+    throw Object.assign(new Error('El archivo no es una imagen JPG, PNG o WEBP válida.'), { status: 400 });
+  }
+  return mime;
+}
+
+// Convierte la referencia de foto guardada en una URL que el navegador puede abrir.
+async function presentarReporte(reporte) {
+  if (!reporte) return reporte;
+  return { ...reporte, foto: await resolvePhotoUrl(reporte.foto) };
+}
 
 // ==================== UTILIDADES GEOGRÁFICAS ====================
 
@@ -147,26 +186,14 @@ async function obtenerReportesUltimas24h() {
   return db.listarReportes24h();
 }
 
-// Consulta opcional al módulo simulador de Leonel para sumar zonas inundadas a evitar
+// Consulta el módulo simulador de Leonel (en proceso, sin HTTP) para sumar zonas inundadas a evitar
 async function obtenerPoligonosSimulador() {
   try {
-    const respPronostico = await fetch(
-      `http://127.0.0.1:${PORT}/api/simulador/pronostico`,
-      { signal: AbortSignal.timeout(2000) }
-    );
-    if (!respPronostico.ok) return [];
-    const pronostico = await respPronostico.json();
+    const pronostico = await simuladorRouter.obtenerPronostico();
     const lluvia = Number(pronostico?.lluvia_24h_mm);
     if (!Number.isFinite(lluvia) || lluvia <= 0) return [];
 
-    const respZonas = await fetch(
-      `http://127.0.0.1:${PORT}/api/simulador/zonas?lluvia_mm=${encodeURIComponent(lluvia)}`,
-      { signal: AbortSignal.timeout(2000) }
-    );
-    if (!respZonas.ok) return [];
-    const geojson = await respZonas.json();
-    if (!Array.isArray(geojson?.features)) return [];
-
+    const geojson = simuladorRouter.calcularZonas(lluvia);
     const poligonos = [];
     for (const feature of geojson.features) {
       const geom = feature?.geometry;
@@ -178,7 +205,8 @@ async function obtenerPoligonosSimulador() {
       }
     }
     return poligonos;
-  } catch {
+  } catch (error) {
+    console.warn('No se pudieron obtener zonas del simulador:', error.message);
     return [];
   }
 }
@@ -376,42 +404,37 @@ async function consultarRutaOSRM(origen, destino, poligonosEvitar) {
 // ==================== MÓDULOS DE COMPAÑEROS ====================
 
 app.use('/api/simulador', simuladorRouter);
-app.use('/api/verificar', verificadorRouter);
+app.use('/api/verificar', limiteCostoso, verificadorRouter);
 
 // ==================== RUTAS DE IA DE MAIGUA ====================
 
 // Análisis visual independiente para ciudadanos y pruebas del módulo.
-app.post('/api/ia/foto', upload.single('foto'), async (req, res) => {
+// Solo analiza: no guarda la fotografía ni crea reportes.
+app.post('/api/ia/foto', limiteCostoso, upload.single('foto'), async (req, res, next) => {
   if (!req.file) {
     return res.status(400).json({ error: 'Adjunta una fotografía.' });
   }
 
-  const tipoRaw = String(req.body.tipo || 'otro').toLowerCase().trim();
-  const tipo = TIPOS_VALIDOS.has(tipoRaw) ? tipoRaw : 'otro';
-  const ext = req.file.mimetype === 'image/png' ? '.png' : req.file.mimetype === 'image/webp' ? '.webp' : '.jpg';
-  const tempPhotoPath = path.join(UPLOADS_DIR, `.analysis-${Date.now()}-${Math.round(Math.random() * 1e9)}${ext}`);
-  fs.writeFileSync(tempPhotoPath, req.file.buffer);
-
+  let mime;
   try {
-    const fotoUrl = await savePhoto(req.file);
-    const resultado = await analizarFoto(tempPhotoPath, tipo);
-    return res.json({
-      tipo,
-      foto: fotoUrl,
-      ...resultado
-    });
+    mime = validarFotoSubida(req.file);
   } catch (error) {
-    console.error('Error en POST /api/ia/foto:', error);
+    return next(error);
+  }
+
+  const tipo = normalizarTipo(req.body.tipo);
+  try {
+    const resultado = await analizarImagen(req.file.buffer, mime, tipo);
+    return res.json({ tipo, foto: null, ...resultado });
+  } catch (error) {
+    console.error('Error en POST /api/ia/foto:', error.message);
     return res.status(502).json({
       tipo,
       foto: null,
       verificado: false,
       gravedad: null,
-      explicacion:
-        'No fue posible completar el análisis automático. El reporte no fue eliminado.'
+      explicacion: 'No fue posible completar el análisis automático. Inténtalo nuevamente más tarde.'
     });
-  } finally {
-    if (fs.existsSync(tempPhotoPath)) fs.unlinkSync(tempPhotoPath);
   }
 });
 
@@ -421,7 +444,7 @@ app.post('/api/ia/foto', upload.single('foto'), async (req, res) => {
 app.get('/api/reportes', async (_req, res, next) => {
   try {
     const reportes = await obtenerReportesUltimas24h();
-    res.json(reportes);
+    res.json(await Promise.all(reportes.map(presentarReporte)));
   } catch (error) {
     next(error);
   }
@@ -429,116 +452,127 @@ app.get('/api/reportes', async (_req, res, next) => {
 
 // Consulta puntual utilizada por enlaces de automatizaciones.
 app.get('/api/reportes/:id', async (req, res, next) => {
-  const id = Number.parseInt(req.params.id, 10);
-  if (!Number.isInteger(id)) {
+  if (!/^\d{1,15}$/.test(req.params.id)) {
     return res.status(400).json({ error: 'Identificador de reporte inválido.' });
   }
 
   try {
-    const reporte = await db.obtenerReporte(id);
+    const reporte = await db.obtenerReporte(Number(req.params.id));
     if (!reporte) {
       return res.status(404).json({ error: 'Reporte no encontrado.' });
     }
-    return res.json(reporte);
+    return res.json(await presentarReporte(reporte));
   } catch (error) {
     return next(error);
   }
 });
 
-// POST /api/reportes - Crea un reporte, analiza foto con IA, emite por Socket.IO y avisa a n8n
-app.post('/api/reportes', upload.single('foto'), async (req, res) => {
+// Analiza la foto de un reporte y guarda el resultado. Nunca lanza: el reporte se conserva aunque falle la IA.
+async function analizarFotoDeReporte(reporteId, file, mime, tipo) {
   try {
-    const tipoRaw = String(req.body.tipo || 'otro').toLowerCase().trim();
-    const tipo = TIPOS_VALIDOS.has(tipoRaw) ? tipoRaw : 'otro';
-    const descripcion = String(req.body.descripcion || '').trim();
-    const lat = Number.parseFloat(req.body.lat);
-    const lng = Number.parseFloat(req.body.lng);
+    const resultadoIA = await analizarImagen(file.buffer, mime, tipo);
+    const gravedadRaw = resultadoIA?.gravedad ? String(resultadoIA.gravedad).toLowerCase() : null;
+    const gravedad = GRAVEDADES_VALIDAS.has(gravedadRaw) ? gravedadRaw : null;
 
-    if (!Number.isFinite(lat) || !Number.isFinite(lng) ||
-        lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+    await db.actualizarAnalisis(reporteId, {
+      verificado: Boolean(resultadoIA?.verificado),
+      gravedad,
+      coincide: Boolean(resultadoIA?.verificado),
+      explicacion: resultadoIA?.explicacion || null,
+      resultado: resultadoIA
+    });
+    return {
+      coincide: Boolean(resultadoIA?.verificado),
+      gravedad,
+      explicacion: resultadoIA?.explicacion || ''
+    };
+  } catch (errIA) {
+    console.warn('Error al analizar foto con IA (continúa sin verificar):', errIA.message);
+    return {
+      coincide: false,
+      gravedad: null,
+      explicacion: 'No fue posible completar el análisis automático.'
+    };
+  }
+}
+
+function notificarN8n(reporte) {
+  const webhookUrl = process.env.N8N_WEBHOOK_REPORTE;
+  if (!webhookUrl) return;
+  fetch(webhookUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(reporte),
+    signal: AbortSignal.timeout(5000)
+  })
+    .then((resp) => {
+      if (!resp.ok) console.warn(`n8n respondió ${resp.status} al notificar el reporte ${reporte.id}.`);
+    })
+    .catch((errWebhook) => {
+      console.warn('No se pudo notificar a n8n:', errWebhook.message);
+    });
+}
+
+// POST /api/reportes - Crea un reporte, analiza foto con IA, emite por Socket.IO y avisa a n8n
+app.post('/api/reportes', limiteCostoso, upload.single('foto'), async (req, res, next) => {
+  try {
+    const tipo = normalizarTipo(req.body?.tipo);
+    const descripcion = String(req.body?.descripcion || '').trim();
+    const lat = Number.parseFloat(req.body?.lat);
+    const lng = Number.parseFloat(req.body?.lng);
+
+    if (!coordenadasValidas(lat, lng)) {
       return res.status(400).json({ error: 'Latitud y longitud inválidas.' });
     }
-
-    let fotoUrl = null;
-    let tempPhotoPath = null;
-    if (req.file) {
-      fotoUrl = await savePhoto(req.file);
-      const ext = req.file.mimetype === 'image/png' ? '.png' : req.file.mimetype === 'image/webp' ? '.webp' : '.jpg';
-      tempPhotoPath = path.join(UPLOADS_DIR, `.analysis-${Date.now()}-${Math.round(Math.random() * 1e9)}${ext}`);
-      fs.writeFileSync(tempPhotoPath, req.file.buffer);
+    if (descripcion.length > DESCRIPCION_MAX) {
+      return res.status(400).json({ error: `La descripción no puede superar ${DESCRIPCION_MAX} caracteres.` });
     }
-    const fecha = new Date().toISOString();
+
+    const mime = validarFotoSubida(req.file);
+
+    // Si el almacenamiento falla, el reporte se guarda igual: en una emergencia importa más la ubicación.
+    let fotoRef = null;
+    let avisoFoto = null;
+    if (req.file) {
+      try {
+        fotoRef = await savePhoto(req.file);
+      } catch (errFoto) {
+        console.error('No se pudo guardar la foto del reporte:', errFoto.message);
+        avisoFoto = 'El reporte se guardó, pero la fotografía no pudo almacenarse.';
+      }
+    }
 
     const reporteCreado = await db.crearReporte({
       tipo,
       descripcion,
       lat,
       lng,
-      foto: fotoUrl,
+      foto: fotoRef,
       gravedad: null,
-      verificado: 0,
-      fecha
+      verificado: false,
+      fecha: new Date().toISOString()
     });
-    const reporteId = reporteCreado.id;
 
-    // Llama a analizarFoto(rutaFoto, tipo) del módulo de IA (Maigua).
-    let analisisIA = null;
-    if (tempPhotoPath) {
-      try {
-        const resultadoIA = await analizarFoto(tempPhotoPath, tipo);
-        analisisIA = {
-          coincide: Boolean(resultadoIA?.verificado),
-          gravedad: resultadoIA?.gravedad || null,
-          explicacion: resultadoIA?.explicacion || ''
-        };
-        const verificado = resultadoIA?.verificado ? 1 : 0;
-        const gravedadRaw = resultadoIA?.gravedad
-          ? String(resultadoIA.gravedad).toLowerCase()
-          : null;
-        const gravedad = GRAVEDADES_VALIDAS.has(gravedadRaw) ? gravedadRaw : null;
+    const analisisIA = req.file
+      ? await analizarFotoDeReporte(reporteCreado.id, req.file, mime, tipo)
+      : null;
 
-        await db.actualizarAnalisis(reporteId, {
-          verificado: Boolean(verificado),
-          gravedad,
-          coincide: resultadoIA?.verificado,
-          explicacion: resultadoIA?.explicacion,
-          resultado: resultadoIA
-        });
-      } catch (errIA) {
-        console.warn('Error al analizar foto con IA (continúa sin verificar):', errIA.message);
-        analisisIA = {
-          coincide: false,
-          gravedad: null,
-          explicacion: 'No fue posible completar el análisis automático.'
-        };
-      }
-    }
-
-    const reporte = await db.obtenerReporte(reporteId);
-    if (tempPhotoPath && fs.existsSync(tempPhotoPath)) fs.unlinkSync(tempPhotoPath);
+    const reporte = await presentarReporte(await db.obtenerReporte(reporteCreado.id));
+    const respuesta = {
+      ...reporte,
+      ...(analisisIA ? { analisis_ia: analisisIA } : {}),
+      ...(avisoFoto ? { aviso_foto: avisoFoto } : {})
+    };
 
     // Emite en tiempo real a todos los clientes conectados
-    const reporteConIA = analisisIA ? { ...reporte, analisis_ia: analisisIA } : reporte;
-
-    io.emit('nuevo_reporte', reporteConIA);
-
+    io.emit('nuevo_reporte', respuesta);
     // Envía el reporte al webhook de n8n sin bloquear la respuesta si falla
-    const webhookUrl = process.env.N8N_WEBHOOK_REPORTE;
-    if (webhookUrl) {
-      fetch(webhookUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(reporteConIA),
-        signal: AbortSignal.timeout(5000)
-      }).catch((errWebhook) => {
-        console.warn('No se pudo notificar a n8n:', errWebhook.message);
-      });
-    }
+    notificarN8n(respuesta);
 
-    res.status(201).json(reporteConIA);
+    return res.status(201).json(respuesta);
   } catch (error) {
-    console.error('Error al crear reporte:', error);
-    res.status(500).json({ error: 'No se pudo guardar el reporte.' });
+    if (!error.status) console.error('Error al crear reporte:', error);
+    return next(error.status ? error : Object.assign(new Error('No se pudo guardar el reporte.'), { status: 500 }));
   }
 });
 
@@ -570,8 +604,7 @@ app.post('/api/ruta', async (req, res) => {
     const lat = Number.parseFloat(req.body?.origen?.lat);
     const lng = Number.parseFloat(req.body?.origen?.lng);
 
-    if (!Number.isFinite(lat) || !Number.isFinite(lng) ||
-        lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+    if (!coordenadasValidas(lat, lng)) {
       return res.status(400).json({ error: 'Se requiere origen: { lat, lng } válido.' });
     }
 
@@ -590,15 +623,17 @@ app.post('/api/ruta', async (req, res) => {
       if (!destino) {
         return res.status(404).json({ error: 'El punto seguro seleccionado no existe.' });
       }
-    } else if (
-      Number.isFinite(Number.parseFloat(req.body?.destino?.lat)) &&
-      Number.isFinite(Number.parseFloat(req.body?.destino?.lng))
-    ) {
+    } else if (req.body?.destino !== undefined && req.body?.destino !== null) {
+      const destLat = Number.parseFloat(req.body.destino.lat);
+      const destLng = Number.parseFloat(req.body.destino.lng);
+      if (!coordenadasValidas(destLat, destLng)) {
+        return res.status(400).json({ error: 'El destino debe tener lat y lng válidos.' });
+      }
       destino = {
         id: 'personalizado',
-        nombre: String(req.body?.destino?.nombre || 'Destino seleccionado'),
-        lat: Number.parseFloat(req.body.destino.lat),
-        lng: Number.parseFloat(req.body.destino.lng)
+        nombre: String(req.body.destino.nombre || 'Destino seleccionado').slice(0, 120),
+        lat: destLat,
+        lng: destLng
       };
     } else {
       let menorDistancia = Infinity;
@@ -716,13 +751,44 @@ app.use((error, _req, res, _next) => {
   });
 });
 
-server.listen(PORT, () => {
-  console.log(`Backend RutaSegura SD corriendo en http://localhost:${PORT}`);
-});
+function advertenciasDeProduccion() {
+  if (!isProduction) return;
+  if (db.mode !== 'postgres') {
+    console.warn('ADVERTENCIA: producción sin DATABASE_URL. SQLite en un disco efímero pierde los reportes en cada despliegue.');
+  }
+  if (effectiveOrigins.length === 0) {
+    console.warn('ADVERTENCIA: CORS_ORIGINS vacío en producción. El frontend no podrá llamar a la API.');
+  }
+  if (!process.env.SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
+    console.warn('ADVERTENCIA: sin Supabase Storage las fotos se guardan en disco local efímero.');
+  }
+}
 
-process.on('SIGTERM', async () => {
-  server.close(async () => {
-    await db.close();
-    process.exit(0);
+if (require.main === module) {
+  server.listen(PORT, () => {
+    console.log(`Backend RutaSegura SD corriendo en http://localhost:${PORT} (base de datos: ${db.mode})`);
+    advertenciasDeProduccion();
   });
-});
+}
+
+let cerrando = false;
+function apagar(senal) {
+  if (cerrando) return;
+  cerrando = true;
+  console.log(`${senal} recibido, cerrando servidor...`);
+  io.close();
+  server.close(async () => {
+    try {
+      await db.close();
+    } finally {
+      process.exit(0);
+    }
+  });
+  // Si quedan conexiones abiertas, fuerza la salida.
+  setTimeout(() => process.exit(0), 8000).unref();
+}
+
+process.on('SIGTERM', () => apagar('SIGTERM'));
+process.on('SIGINT', () => apagar('SIGINT'));
+
+module.exports = { app, server, io };

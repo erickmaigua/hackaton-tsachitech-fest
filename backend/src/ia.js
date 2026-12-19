@@ -6,8 +6,7 @@
  * ubicación ni autenticidad de una fotografía.
  */
 
-const fs = require('fs');
-const path = require('path');
+require('./env');
 
 const PROVEEDOR = String(process.env.IA_PROVEEDOR || '').trim().toLowerCase();
 const API_URL =
@@ -144,17 +143,28 @@ async function consultarIA(messages, modelo = MODEL) {
   return extraerJson(contenido);
 }
 
+const MIMES_ADMITIDOS = new Set(['image/jpeg', 'image/png', 'image/webp']);
+
 /**
- * Analiza una imagen de un reporte ciudadano.
- * @param {string|null} rutaFoto Ruta absoluta del archivo subido.
- * @param {string} tipo inundacion|bloqueo|deslave|otro
+ * Analiza una imagen en memoria.
+ * @param {Buffer} buffer Contenido de la imagen.
+ * @param {string} mime image/jpeg|image/png|image/webp
+ * @param {string} tipo Tipo de incidente declarado.
  */
-async function analizarFoto(rutaFoto, tipo) {
-  if (!rutaFoto || !fs.existsSync(rutaFoto)) {
+async function analizarImagen(buffer, mime, tipo) {
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
     return {
       verificado: false,
       gravedad: null,
       explicacion: 'No se recibió una fotografía válida.'
+    };
+  }
+
+  if (!MIMES_ADMITIDOS.has(mime)) {
+    return {
+      verificado: false,
+      gravedad: null,
+      explicacion: 'Formato no admitido. Utiliza JPG, PNG o WEBP.'
     };
   }
 
@@ -166,24 +176,7 @@ async function analizarFoto(rutaFoto, tipo) {
     };
   }
 
-  const extension = path.extname(rutaFoto).toLowerCase();
-  const mimePorExtension = {
-    '.jpg': 'image/jpeg',
-    '.jpeg': 'image/jpeg',
-    '.png': 'image/png',
-    '.webp': 'image/webp'
-  };
-  const mime = mimePorExtension[extension];
-
-  if (!mime) {
-    return {
-      verificado: false,
-      gravedad: null,
-      explicacion: 'Formato no admitido. Utiliza JPG, PNG o WEBP.'
-    };
-  }
-
-  const imagenBase64 = fs.readFileSync(rutaFoto).toString('base64');
+  const imagenBase64 = buffer.toString('base64');
 
   let resultado;
   try {
@@ -363,4 +356,4 @@ async function verificarTexto(texto, comunicados = []) {
   };
 }
 
-module.exports = { analizarFoto, verificarTexto };
+module.exports = { analizarImagen, verificarTexto };

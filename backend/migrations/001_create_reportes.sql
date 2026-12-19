@@ -14,6 +14,11 @@ CREATE TABLE IF NOT EXISTS reportes (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- Tablas creadas con versiones anteriores pueden no tener las columnas de IA.
+ALTER TABLE reportes ADD COLUMN IF NOT EXISTS ia_coincide BOOLEAN;
+ALTER TABLE reportes ADD COLUMN IF NOT EXISTS ia_explicacion TEXT;
+ALTER TABLE reportes ADD COLUMN IF NOT EXISTS ia_resultado JSONB;
+
 CREATE INDEX IF NOT EXISTS reportes_fecha_idx ON reportes (fecha DESC);
 
 CREATE TABLE IF NOT EXISTS puntos_seguros (

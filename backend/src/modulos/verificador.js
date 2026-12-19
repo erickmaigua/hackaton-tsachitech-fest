@@ -9,14 +9,16 @@ const COMUNICADOS_PATH = path.resolve(
   '../../data/comunicados.json'
 );
 
-function leerComunicados() {
+function leerCatalogo() {
   try {
-    const contenido = fs.readFileSync(COMUNICADOS_PATH, 'utf8');
-    const datos = JSON.parse(contenido);
-    return Array.isArray(datos.comunicados) ? datos.comunicados : [];
+    const datos = JSON.parse(fs.readFileSync(COMUNICADOS_PATH, 'utf8'));
+    return {
+      comunicados: Array.isArray(datos.comunicados) ? datos.comunicados : [],
+      fuentes: Array.isArray(datos.fuentes) ? datos.fuentes : []
+    };
   } catch (error) {
     console.error('Error leyendo comunicados oficiales:', error.message);
-    return [];
+    return { comunicados: [], fuentes: [] };
   }
 }
 
@@ -36,15 +38,8 @@ router.post('/', async (req, res) => {
   }
 
   try {
-    const comunicados = leerComunicados();
+    const { comunicados, fuentes: catalogoFuentes } = leerCatalogo();
     const resultado = await verificarTexto(texto, comunicados);
-    const catalogoFuentes = (() => {
-      try {
-        return JSON.parse(fs.readFileSync(COMUNICADOS_PATH, 'utf8')).fuentes || [];
-      } catch {
-        return [];
-      }
-    })();
 
     return res.json({
       ...resultado,
