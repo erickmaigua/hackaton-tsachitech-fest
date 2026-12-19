@@ -44,7 +44,8 @@ const corsOptions = {
     if (!origin || effectiveOrigins.includes(origin)) {
       callback(null, true);
     } else {
-      callback(Object.assign(new Error('Origen no autorizado por CORS.'), { status: 403 }));
+      console.warn(`CORS bloqueó el origen: ${origin} (agrégalo a CORS_ORIGINS si es tuyo)`);
+      callback(Object.assign(new Error('Origen no autorizado por CORS.'), { status: 403, cors: true }));
     }
   },
   methods: ['GET', 'POST', 'OPTIONS'],
@@ -748,7 +749,7 @@ app.use((error, _req, res, _next) => {
     return res.status(error.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({ error: error.message });
   }
   const status = Number(error.status) || 500;
-  console.error('Error de servidor:', error);
+  if (!error.cors) console.error('Error de servidor:', error);
   return res.status(status).json({
     error: status >= 500 ? 'Error interno del servidor.' : error.message
   });
