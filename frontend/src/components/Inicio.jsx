@@ -1,4 +1,6 @@
 import { useEffect, useState } from 'react';
+import { apiUrl } from '../config/api';
+import { crearSocket } from '../config/socket';
 
 const MODULOS = [
   {
@@ -94,10 +96,10 @@ export default function Inicio({ onNavegar }) {
     async function cargarResumen() {
       try {
         const [rPronostico, rSeguros, rCriticos, rReportes] = await Promise.allSettled([
-          fetch('/api/simulador/pronostico', { signal: controller.signal }),
-          fetch('/api/puntos-seguros', { signal: controller.signal }),
-          fetch('/api/puntos-criticos', { signal: controller.signal }),
-          fetch('/api/reportes', { signal: controller.signal })
+          fetch(apiUrl('/api/simulador/pronostico'), { signal: controller.signal }),
+          fetch(apiUrl('/api/puntos-seguros'), { signal: controller.signal }),
+          fetch(apiUrl('/api/puntos-criticos'), { signal: controller.signal }),
+          fetch(apiUrl('/api/reportes'), { signal: controller.signal })
         ]);
 
         const nuevo = {
@@ -140,7 +142,17 @@ export default function Inicio({ onNavegar }) {
     }
 
     cargarResumen();
-    return () => controller.abort();
+
+    // Actualiza el contador de reportes en tiempo real vía Socket.IO
+    const socket = crearSocket();
+    socket.on('nuevo_reporte', () => {
+      setEstado((prev) => ({ ...prev, totalReportes: prev.totalReportes + 1 }));
+    });
+
+    return () => {
+      controller.abort();
+      socket.disconnect();
+    };
   }, []);
 
   return (

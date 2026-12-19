@@ -725,6 +725,12 @@ body,
   color: #92400e;
 }
 
+.filtro-chip.activo.chip-inundable {
+  background: #f0f9ff;
+  border-color: #7dd3fc;
+  color: #0369a1;
+}
+
 .filtro-chip.activo.chip-reporte {
   background: #fef2f2;
   border-color: #fca5a5;

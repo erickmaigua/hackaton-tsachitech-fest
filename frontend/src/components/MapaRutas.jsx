@@ -10,7 +10,8 @@ import {
   useMapEvents
 } from 'react-leaflet';
 import L from 'leaflet';
-import { io } from 'socket.io-client';
+import { apiUrl, mediaUrl } from '../config/api';
+import { crearSocket } from '../config/socket';
 
 // Centro de Santo Domingo de los Tsáchilas, Ecuador
 const CENTRO_SD = { lat: -0.2537, lng: -79.1719 };
@@ -159,7 +160,8 @@ export default function MapaRutas() {
 
   // Filtros rápidos de capas y estado de conexión en vivo
   const [verSeguros, setVerSeguros] = useState(true);
-  const [verCriticos, setVerCriticos] = useState(true);
+  const [verSocavones, setVerSocavones] = useState(true);
+  const [verInundables, setVerInundables] = useState(true);
   const [verReportes, setVerReportes] = useState(true);
   const [socketConectado, setSocketConectado] = useState(false);
   const [mostrarGuia, setMostrarGuia] = useState(true);
@@ -255,9 +257,9 @@ export default function MapaRutas() {
     async function cargarDatosIniciales() {
       try {
         const [respReportes, respPuntos, respCriticos] = await Promise.all([
-          fetch('/api/reportes', { signal: controller.signal }),
-          fetch('/api/puntos-seguros', { signal: controller.signal }),
-          fetch('/api/puntos-criticos', { signal: controller.signal })
+          fetch(apiUrl('/api/reportes'), { signal: controller.signal }),
+          fetch(apiUrl('/api/puntos-seguros'), { signal: controller.signal }),
+          fetch(apiUrl('/api/puntos-criticos'), { signal: controller.signal })
         ]);
         if (!montadoRef.current) return;
         if (respReportes.ok) {
@@ -294,7 +296,7 @@ export default function MapaRutas() {
           payload.destinoId = Number(destinoActual);
         }
 
-        const resp = await fetch('/api/ruta', {
+        const resp = await fetch(apiUrl('/api/ruta'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
@@ -335,7 +337,7 @@ export default function MapaRutas() {
 
   // Conexión Socket.IO para recibir nuevos reportes en vivo y recalcular ruta
   useEffect(() => {
-    const socket = io();
+    const socket = crearSocket();
 
     socket.on('connect', () => {
       if (montadoRef.current) setSocketConectado(true);
@@ -396,7 +398,7 @@ export default function MapaRutas() {
         formData.append('foto', foto);
       }
 
-      const resp = await fetch('/api/reportes', {
+      const resp = await fetch(apiUrl('/api/reportes'), {
         method: 'POST',
         body: formData
       });
@@ -457,7 +459,7 @@ export default function MapaRutas() {
         </span>
       </div>
 
-      {/* Filtros táctiles de capas del mapa */}
+      {/* Filtros táctiles de capas del mapa (1 a 1 con los marcadores) */}
       <div className="mapa-filtros" aria-label="Filtros de marcadores del mapa">
         <button
           type="button"
@@ -468,10 +470,19 @@ export default function MapaRutas() {
         </button>
         <button
           type="button"
-          className={`filtro-chip ${verCriticos ? 'activo chip-critico' : ''}`}
-          onClick={() => setVerCriticos((v) => !v)}
+          className={`filtro-chip ${verSocavones ? 'activo chip-critico' : ''}`}
+          onClick={() => setVerSocavones((v) => !v)}
         >
-          <i className="leyenda-dot dot-socavon" /> Socavones / Zonas ({puntosCriticos.length})
+          <i className="leyenda-dot dot-socavon" /> Socavones (
+          {puntosCriticos.filter((p) => p.tipo === 'socavon').length})
+        </button>
+        <button
+          type="button"
+          className={`filtro-chip ${verInundables ? 'activo chip-inundable' : ''}`}
+          onClick={() => setVerInundables((v) => !v)}
+        >
+          <i className="leyenda-dot dot-inundacion" /> Inundables (
+          {puntosCriticos.filter((p) => p.tipo !== 'socavon').length})
         </button>
         <button
           type="button"
@@ -578,8 +589,11 @@ export default function MapaRutas() {
             ))}
 
           {/* Puntos críticos documentados (socavones e inundaciones registradas) */}
-          {verCriticos &&
-            puntosCriticos.map((punto) => (
+          {puntosCriticos
+            .filter((punto) =>
+              punto.tipo === 'socavon' ? verSocavones : verInundables
+            )
+            .map((punto) => (
               <Marker
                 key={`critico-${punto.id}`}
                 position={[punto.lat, punto.lng]}
@@ -630,7 +644,7 @@ export default function MapaRutas() {
                 <Popup>
                   <div className="popup-reporte">
                     {rep.foto && (
-                      <img src={rep.foto} alt={`Foto de ${rep.tipo}`} loading="lazy" />
+                      <img src={mediaUrl(rep.foto)} alt={`Foto de ${rep.tipo}`} loading="lazy" />
                     )}
                     <div className="popup-titulo">
                       {ETIQUETAS_TIPO[rep.tipo] || rep.tipo}

@@ -10,6 +10,8 @@ import {
   useMap
 } from 'react-leaflet';
 import L from 'leaflet';
+import { apiUrl } from '../config/api';
+import { crearSocket } from '../config/socket';
 
 const CENTRO = [-0.2537, -79.1719];
 
@@ -51,6 +53,14 @@ const ESCENARIOS = [
 const iconoPuntoSeguro = L.divIcon({
   className: '',
   html: '<div class="pin-seguro" title="Punto seguro">✓</div>',
+  iconSize: [26, 26],
+  iconAnchor: [13, 13],
+  popupAnchor: [0, -13]
+});
+
+const iconoSocavonSim = L.divIcon({
+  className: '',
+  html: '<div class="pin-socavon" title="Socavón documentado">⚠</div>',
   iconSize: [26, 26],
   iconAnchor: [13, 13],
   popupAnchor: [0, -13]
@@ -141,26 +151,35 @@ export default function Simulador() {
   const [avisoPronostico, setAvisoPronostico] = useState('');
   const [cargando, setCargando] = useState(false);
 
-  // Relación con el resto de la plataforma (reportes ciudadanos y puntos seguros)
+  // Relación con el resto de la plataforma (reportes ciudadanos, socavones y puntos seguros)
   const [reportes, setReportes] = useState([]);
   const [puntosSeguros, setPuntosSeguros] = useState([]);
+  const [socavones, setSocavones] = useState([]);
   const [mostrarReportes, setMostrarReportes] = useState(true);
   const [mostrarPuntosSeguros, setMostrarPuntosSeguros] = useState(true);
+  const [mostrarSocavones, setMostrarSocavones] = useState(true);
   const [zonaEnfocada, setZonaEnfocada] = useState(null);
 
   const ultimoPedido = useRef(0);
 
-  // Carga reportes ciudadanos recientes y puntos seguros para relacionarlos con las zonas simuladas
+  // Carga reportes ciudadanos recientes, puntos seguros y socavones documentados
   useEffect(() => {
     const controller = new AbortController();
     async function cargarCapasMapa() {
       try {
-        const [rRep, rPts] = await Promise.all([
-          fetch('/api/reportes', { signal: controller.signal }),
-          fetch('/api/puntos-seguros', { signal: controller.signal })
+        const [rRep, rPts, rCrit] = await Promise.all([
+          fetch(apiUrl('/api/reportes'), { signal: controller.signal }),
+          fetch(apiUrl('/api/puntos-seguros'), { signal: controller.signal }),
+          fetch(apiUrl('/api/puntos-criticos'), { signal: controller.signal })
         ]);
         if (rRep.ok) setReportes(await rRep.json());
         if (rPts.ok) setPuntosSeguros(await rPts.json());
+        if (rCrit.ok) {
+          const crit = await rCrit.json();
+          if (Array.isArray(crit)) {
+            setSocavones(crit.filter((c) => c.tipo === 'socavon'));
+          }
+        }
       } catch (err) {
         if (err.name !== 'AbortError') {
           console.warn('No se pudieron cargar capas complementarias en Simulador:', err.message);
@@ -168,7 +187,20 @@ export default function Simulador() {
       }
     }
     cargarCapasMapa();
-    return () => controller.abort();
+
+    // Sincroniza nuevos reportes ciudadanos en tiempo real sobre el mapa del simulador
+    const socket = crearSocket();
+    socket.on('nuevo_reporte', (reporteNuevo) => {
+      setReportes((prev) => {
+        if (prev.some((r) => r.id === reporteNuevo.id)) return prev;
+        return [reporteNuevo, ...prev];
+      });
+    });
+
+    return () => {
+      controller.abort();
+      socket.disconnect();
+    };
   }, []);
 
   // Pide las zonas cada vez que cambia la barra o el escenario, con debounce y AbortController
@@ -177,7 +209,7 @@ export default function Simulador() {
     const controller = new AbortController();
     const espera = setTimeout(async () => {
       try {
-        const r = await fetch(`/api/simulador/zonas?lluvia_mm=${lluvia}`, {
+        const r = await fetch(apiUrl(`/api/simulador/zonas?lluvia_mm=${lluvia}`), {
           signal: controller.signal
         });
         if (!r.ok) throw new Error();
@@ -203,7 +235,7 @@ export default function Simulador() {
     setCargando(true);
     setAvisoPronostico('');
     try {
-      const r = await fetch('/api/simulador/pronostico');
+      const r = await fetch(apiUrl('/api/simulador/pronostico'));
       const datos = await r.json();
       setPronostico(datos);
       const valor = Math.min(200, Math.max(0, Math.round(datos.lluvia_24h_mm)));
@@ -433,6 +465,14 @@ export default function Simulador() {
           />
           Puntos seguros ({puntosSeguros.length})
         </label>
+        <label>
+          <input
+            type="checkbox"
+            checked={mostrarSocavones}
+            onChange={(e) => setMostrarSocavones(e.target.checked)}
+          />
+          Socavones documentados ({socavones.length})
+        </label>
       </div>
 
       {/* Mapa interactivo con HUD flotante y contornos orgánicos de agua */}
@@ -484,6 +524,25 @@ export default function Simulador() {
                   <strong>{punto.nombre}</strong>
                   <br />
                   <span style={{ color: '#15803d', fontWeight: 600 }}>Punto seguro</span>
+                </Popup>
+              </Marker>
+            ))}
+
+          {/* Socavones documentados integrados */}
+          {mostrarSocavones &&
+            socavones.map((soc) => (
+              <Marker
+                key={`sim-soc-${soc.id}`}
+                position={[soc.lat, soc.lng]}
+                icon={iconoSocavonSim}
+              >
+                <Popup>
+                  <strong>{soc.nombre}</strong>
+                  <br />
+                  <small style={{ color: '#92400e', fontWeight: 700 }}>
+                    Socavón documentado ({soc.fecha_registro})
+                  </small>
+                  <p style={{ margin: '4px 0 0', fontSize: 12 }}>{soc.descripcion}</p>
                 </Popup>
               </Marker>
             ))}
