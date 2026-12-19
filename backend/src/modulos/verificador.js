@@ -58,4 +58,6 @@ router.post('/', async (req, res) => {
   }
 });
 
+router.leerCatalogo = leerCatalogo;
+
 module.exports = router;

@@ -9,4 +9,7 @@ if (!process.env.__RUTASEGURA_ENV_LOADED) {
   process.env.__RUTASEGURA_ENV_LOADED = '1';
 }
 
+// Algunas redes anuncian IPv6 pero no lo enrutan: priorizar IPv4 evita timeouts al llamar a la IA y a los mapas.
+require('dns').setDefaultResultOrder('ipv4first');
+
 module.exports = process.env;

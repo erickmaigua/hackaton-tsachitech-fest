@@ -197,6 +197,15 @@ export default function Inicio({ onNavegar }) {
             >
               🔎 Verificar un rumor
             </button>
+            <a
+              className="inicio-cta-fantasma"
+              href="https://t.me/rutasegurasd_bot"
+              target="_blank"
+              rel="noopener noreferrer"
+              style={{ textDecoration: 'none' }}
+            >
+              ✈️ Verificar por Telegram
+            </a>
           </div>
 
           {/* INDICADORES EN VIVO DEL SISTEMA */}

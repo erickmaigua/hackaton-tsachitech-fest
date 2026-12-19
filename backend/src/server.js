@@ -13,6 +13,7 @@ const db = require('./db');
 const { analizarImagen } = require('./ia');
 const simuladorRouter = require('./modulos/simulador');
 const verificadorRouter = require('./modulos/verificador');
+const telegram = require('./telegram');
 const {
   savePhoto,
   resolvePhotoUrl,
@@ -568,6 +569,8 @@ app.post('/api/reportes', limiteCostoso, upload.single('foto'), async (req, res,
     io.emit('nuevo_reporte', respuesta);
     // Envía el reporte al webhook de n8n sin bloquear la respuesta si falla
     notificarN8n(respuesta);
+    // Alerta directa al grupo de Telegram (si TELEGRAM_BOT_TOKEN y TELEGRAM_CHAT_ID están configurados)
+    telegram.notificarReporte(respuesta);
 
     return res.status(201).json(respuesta);
   } catch (error) {
@@ -768,6 +771,7 @@ if (require.main === module) {
   server.listen(PORT, () => {
     console.log(`Backend RutaSegura SD corriendo en http://localhost:${PORT} (base de datos: ${db.mode})`);
     advertenciasDeProduccion();
+    telegram.iniciarBot(() => verificadorRouter.leerCatalogo().comunicados);
   });
 }
 
@@ -775,6 +779,7 @@ let cerrando = false;
 function apagar(senal) {
   if (cerrando) return;
   cerrando = true;
+  telegram.detenerBot();
   console.log(`${senal} recibido, cerrando servidor...`);
   io.close();
   server.close(async () => {

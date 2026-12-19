@@ -34,6 +34,7 @@ const testEnv = {
   IA_API_URL: 'https://api.openai.com/v1/chat/completions',
   ORS_API_KEY: '',
   N8N_WEBHOOK_REPORTE: '',
+  TELEGRAM_BOT_TOKEN: '',
   RATE_LIMIT_MAX: '1000',
   RATE_LIMIT_IA_MAX: '1000'
 };
