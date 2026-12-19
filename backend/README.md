@@ -27,8 +27,13 @@ No use la clave `service_role` como variable pública del frontend.
 ## Supabase Storage
 
 1. Cree el bucket privado o público indicado por `SUPABASE_STORAGE_BUCKET`.
-2. Configure `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` y `SUPABASE_STORAGE_BUCKET`.
-3. Si el bucket es público, las URLs devueltas serán públicas. Para un bucket privado se requiere una estrategia de URLs firmadas adicional.
+2. Configure `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` y `SUPABASE_STORAGE_BUCKET=rutasegura-reportes`.
+3. Cree el bucket privado mediante:
+   ```bash
+   npm run setup:supabase-storage
+   ```
+   El procedimiento usa exclusivamente la API administrativa del backend y configura MIME permitidos y límite de 10 MB.
+4. Las URLs devueltas son URLs firmadas temporales. No haga público el bucket.
 
 Sin configuración Supabase, las fotografías usan el almacenamiento local de desarrollo.
 

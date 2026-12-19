@@ -497,7 +497,13 @@ app.post('/api/reportes', upload.single('foto'), async (req, res) => {
           : null;
         const gravedad = GRAVEDADES_VALIDAS.has(gravedadRaw) ? gravedadRaw : null;
 
-        await db.actualizarAnalisis(reporteId, { verificado: Boolean(verificado), gravedad });
+        await db.actualizarAnalisis(reporteId, {
+          verificado: Boolean(verificado),
+          gravedad,
+          coincide: resultadoIA?.verificado,
+          explicacion: resultadoIA?.explicacion,
+          resultado: resultadoIA
+        });
       } catch (errIA) {
         console.warn('Error al analizar foto con IA (continúa sin verificar):', errIA.message);
         analisisIA = {

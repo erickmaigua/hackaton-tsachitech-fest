@@ -1,5 +1,7 @@
 const fs = require('fs');
 const path = require('path');
+require('dotenv').config({ path: path.resolve(__dirname, '../../.env') });
+require('dotenv').config({ path: path.resolve(__dirname, '../.env'), override: true });
 
 const postgresUrl = process.env.DATABASE_URL || process.env.SUPABASE_DB_URL;
 let mode;
@@ -25,6 +27,10 @@ function createSqlite() {
       fecha TEXT NOT NULL
     )
   `);
+  const columns = db.prepare('PRAGMA table_info(reportes)').all().map((column) => column.name);
+  if (!columns.includes('ia_coincide')) db.exec('ALTER TABLE reportes ADD COLUMN ia_coincide INTEGER');
+  if (!columns.includes('ia_explicacion')) db.exec('ALTER TABLE reportes ADD COLUMN ia_explicacion TEXT');
+  if (!columns.includes('ia_resultado')) db.exec('ALTER TABLE reportes ADD COLUMN ia_resultado TEXT');
   return db;
 }
 
@@ -33,14 +39,19 @@ if (postgresUrl) {
   const { Pool } = require('pg');
   pool = new Pool({
     connectionString: postgresUrl,
-    ssl: process.env.PGSSLMODE === 'disable' ? false : { rejectUnauthorized: process.env.PGSSL_REJECT_UNAUTHORIZED !== 'false' }
+    ssl: process.env.PGSSLMODE === 'disable'
+      ? false
+      : { rejectUnauthorized: process.env.PGSSL_REJECT_UNAUTHORIZED === 'true' },
+    max: Number(process.env.PG_POOL_MAX || 10),
+    idleTimeoutMillis: Number(process.env.PG_IDLE_TIMEOUT_MS || 30000),
+    connectionTimeoutMillis: Number(process.env.PG_CONNECTION_TIMEOUT_MS || 10000)
   });
 } else {
   mode = 'sqlite';
   sqlite = createSqlite();
 }
 
-const listColumns = `id, tipo, descripcion, lat, lng, foto, gravedad, verificado, fecha`;
+const listColumns = `id, tipo, descripcion, lat, lng, foto, gravedad, verificado, fecha, ia_coincide, ia_explicacion, ia_resultado`;
 
 async function healthcheck() {
   if (mode === 'postgres') {
@@ -92,15 +103,26 @@ async function crearReporte({ tipo, descripcion, lat, lng, foto, gravedad = null
   return sqlite.prepare(`SELECT ${listColumns} FROM reportes WHERE id = ?`).get(Number(result.lastInsertRowid));
 }
 
-async function actualizarAnalisis(id, { verificado, gravedad }) {
+async function actualizarAnalisis(id, { verificado, gravedad, coincide = null, explicacion = null, resultado = null }) {
   if (mode === 'postgres') {
     const result = await pool.query(
-      `UPDATE reportes SET verificado=$1, gravedad=$2 WHERE id=$3 RETURNING ${listColumns}`,
-      [verificado ? true : false, gravedad, id]
+      `UPDATE reportes SET verificado=$1, gravedad=$2, ia_coincide=$3, ia_explicacion=$4, ia_resultado=$5
+       WHERE id=$6 RETURNING ${listColumns}`,
+      [verificado ? true : false, gravedad, coincide, explicacion,
+       resultado ? JSON.stringify(resultado) : null, id]
     );
     return result.rows[0] || null;
   }
-  sqlite.prepare(`UPDATE reportes SET verificado=?, gravedad=? WHERE id=?`).run(verificado ? 1 : 0, gravedad, id);
+  sqlite.prepare(
+    `UPDATE reportes SET verificado=?, gravedad=?, ia_coincide=?, ia_explicacion=?, ia_resultado=? WHERE id=?`
+  ).run(
+    verificado ? 1 : 0,
+    gravedad,
+    coincide === null ? null : (coincide ? 1 : 0),
+    explicacion,
+    resultado ? JSON.stringify(resultado) : null,
+    id
+  );
   return obtenerReporte(id);
 }
 

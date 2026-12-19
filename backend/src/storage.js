@@ -18,10 +18,26 @@ function getSupabaseClient() {
   return createClient(url, key, { auth: { persistSession: false } });
 }
 
-function publicSupabaseUrl(objectPath) {
-  const url = process.env.SUPABASE_URL?.replace(/\/$/, '');
-  const bucket = process.env.SUPABASE_STORAGE_BUCKET;
-  return url && bucket ? `${url}/storage/v1/object/public/${bucket}/${objectPath}` : null;
+async function ensureBucket(supabase) {
+  const bucket = process.env.SUPABASE_STORAGE_BUCKET || 'rutasegura-reportes';
+  const { data: buckets, error: listError } = await supabase.storage.listBuckets();
+  if (listError) throw listError;
+  if ((buckets || []).some((item) => item.name === bucket)) return bucket;
+  const { error } = await supabase.storage.createBucket(bucket, {
+    public: false,
+    fileSizeLimit: 10 * 1024 * 1024,
+    allowedMimeTypes: ['image/jpeg', 'image/png', 'image/webp']
+  });
+  if (error) throw error;
+  return bucket;
+}
+
+async function recoverUrl(supabase, bucket, objectPath) {
+  const { data, error } = await supabase.storage
+    .from(bucket)
+    .createSignedUrl(objectPath, 60 * 60);
+  if (error) throw error;
+  return data?.signedUrl || null;
 }
 
 async function savePhoto(file) {
@@ -37,12 +53,11 @@ async function savePhoto(file) {
   const supabase = getSupabaseClient();
 
   if (supabase) {
-    const bucket = process.env.SUPABASE_STORAGE_BUCKET;
-    if (!bucket) {
-      const error = new Error('SUPABASE_STORAGE_BUCKET no está configurado.');
-      error.status = 500;
+    const bucket = await ensureBucket(supabase).catch((ensureError) => {
+      const error = new Error(`No se pudo preparar el bucket: ${ensureError.message}`);
+      error.status = 502;
       throw error;
-    }
+    });
     const { error } = await supabase.storage.from(bucket).upload(objectPath, file.buffer, {
       contentType: file.mimetype,
       upsert: false
@@ -52,7 +67,7 @@ async function savePhoto(file) {
       uploadError.status = 502;
       throw uploadError;
     }
-    return publicSupabaseUrl(objectPath);
+    return recoverUrl(supabase, bucket, objectPath);
   }
 
   const filename = `${objectPath.replace('reportes/', '')}`;
@@ -60,8 +75,26 @@ async function savePhoto(file) {
   return `/uploads/${filename}`;
 }
 
+async function deletePhoto(photoUrl) {
+  if (!photoUrl || !photoUrl.includes('/storage/v1/object/')) return false;
+  const supabase = getSupabaseClient();
+  if (!supabase) return false;
+  const bucket = process.env.SUPABASE_STORAGE_BUCKET || 'rutasegura-reportes';
+  const marker = `/object/sign/${bucket}/`;
+  const publicMarker = `/object/public/${bucket}/`;
+  let objectPath = photoUrl.includes(marker)
+    ? photoUrl.split(marker)[1]?.split('?')[0]
+    : photoUrl.includes(publicMarker)
+      ? photoUrl.split(publicMarker)[1]?.split('?')[0]
+      : null;
+  if (!objectPath) return false;
+  const { error } = await supabase.storage.from(bucket).remove([objectPath]);
+  if (error) throw error;
+  return true;
+}
+
 function cryptoRandom() {
   return require('crypto').randomBytes(12).toString('hex');
 }
 
-module.exports = { savePhoto, MIME_EXTENSIONS, UPLOADS_DIR };
+module.exports = { savePhoto, deletePhoto, ensureBucket, MIME_EXTENSIONS, UPLOADS_DIR };

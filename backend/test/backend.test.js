@@ -2,11 +2,19 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
 const path = require('node:path');
+const fs = require('node:fs');
 
 const port = 3101;
 let server;
+const sqlitePath = path.resolve(__dirname, '../data/rutasegura.db');
+const sqliteBackup = `${sqlitePath}.phase2-test-backup`;
 
 test.before(async () => {
+  fs.copyFileSync(sqlitePath, sqliteBackup);
+  for (const suffix of ['-shm', '-wal']) {
+    const sidecar = sqlitePath + suffix;
+    if (fs.existsSync(sidecar)) fs.copyFileSync(sidecar, `${sidecar}.phase2-test-backup`);
+  }
   server = spawn(process.execPath, [path.resolve(__dirname, '../src/server.js')], {
     cwd: path.resolve(__dirname, '..'),
     env: { ...process.env, PORT: String(port), NODE_ENV: 'test', CORS_ORIGINS: '' },
@@ -22,8 +30,20 @@ test.before(async () => {
   throw new Error('El servidor de prueba no inició.');
 });
 
-test.after(() => {
+test.after(async () => {
   if (server && !server.killed) server.kill('SIGTERM');
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  fs.copyFileSync(sqliteBackup, sqlitePath);
+  fs.unlinkSync(sqliteBackup);
+  for (const suffix of ['-shm', '-wal']) {
+    const sidecar = sqlitePath + suffix;
+    if (fs.existsSync(sidecar)) fs.unlinkSync(sidecar);
+    const backup = `${sidecar}.phase2-test-backup`;
+    if (fs.existsSync(backup)) {
+      fs.copyFileSync(backup, sidecar);
+      fs.unlinkSync(backup);
+    }
+  }
 });
 
 test('health y listado de reportes', async () => {
