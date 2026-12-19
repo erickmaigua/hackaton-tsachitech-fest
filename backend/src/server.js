@@ -6,6 +6,7 @@ const cors = require('cors');
 const multer = require('multer');
 const { Server } = require('socket.io');
 const dotenv = require('dotenv');
+const rateLimit = require('express-rate-limit');
 
 // Carga variables de entorno desde la raíz del repo y/o backend/.env
 dotenv.config({ path: path.resolve(__dirname, '../../.env') });
@@ -15,40 +16,70 @@ const db = require('./db');
 const { analizarFoto } = require('./ia');
 const simuladorRouter = require('./modulos/simulador');
 const verificadorRouter = require('./modulos/verificador');
+const { savePhoto, UPLOADS_DIR, MIME_EXTENSIONS } = require('./storage');
 
 const PORT = Number(process.env.PORT) || 3000;
-const UPLOADS_DIR = path.resolve(__dirname, '../uploads');
 const PUNTOS_SEGUROS_PATH = path.resolve(__dirname, '../data/puntos-seguros.json');
 const PUNTOS_CRITICOS_PATH = path.resolve(__dirname, '../data/puntos-criticos.json');
 
-fs.mkdirSync(UPLOADS_DIR, { recursive: true });
-
 const app = express();
+app.set('trust proxy', 1);
 const server = http.createServer(app);
+
+const allowedOrigins = (process.env.CORS_ORIGINS || '')
+  .split(',')
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+const isProduction = process.env.NODE_ENV === 'production';
+const developmentOrigins = ['http://localhost:5173', 'http://127.0.0.1:5173'];
+const effectiveOrigins = allowedOrigins.length > 0
+  ? allowedOrigins
+  : (isProduction ? [] : developmentOrigins);
+const corsOptions = {
+  origin(origin, callback) {
+    if (!origin || effectiveOrigins.includes(origin)) {
+      callback(null, true);
+    } else {
+      callback(Object.assign(new Error('Origen no autorizado por CORS.'), { status: 403 }));
+    }
+  },
+  methods: ['GET', 'POST', 'OPTIONS'],
+  credentials: true
+};
 const io = new Server(server, {
-  cors: {
-    origin: '*',
-    methods: ['GET', 'POST']
-  }
+  cors: corsOptions
 });
 
-app.use(cors());
-app.use(express.json());
+app.use(cors(corsOptions));
+app.use(express.json({ limit: process.env.JSON_LIMIT || '1mb' }));
 app.use('/uploads', express.static(UPLOADS_DIR));
+app.use('/api', rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: Number(process.env.RATE_LIMIT_MAX || 300),
+  standardHeaders: 'draft-7',
+  legacyHeaders: false
+}));
 
-// Configuración de multer para guardar fotos de reportes
-const storage = multer.diskStorage({
-  destination: (_req, _file, cb) => cb(null, UPLOADS_DIR),
-  filename: (_req, file, cb) => {
-    const ext = path.extname(file.originalname || '').toLowerCase() || '.jpg';
-    const nombreUnico = `${Date.now()}-${Math.round(Math.random() * 1e9)}${ext}`;
-    cb(null, nombreUnico);
+app.get('/health', async (_req, res) => {
+  try {
+    const database = await db.healthcheck();
+    res.json({ status: 'ok', database });
+  } catch (error) {
+    console.error('Healthcheck falló:', error);
+    res.status(503).json({ status: 'degraded', error: 'Base de datos no disponible.' });
   }
 });
 
 const upload = multer({
-  storage,
-  limits: { fileSize: 10 * 1024 * 1024 } // Máximo 10 MB para fotos de celular
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024 },
+  fileFilter(_req, file, cb) {
+    if (Object.keys(MIME_EXTENSIONS).includes(file.mimetype)) {
+      cb(null, true);
+    } else {
+      cb(Object.assign(new Error('Tipo de archivo no permitido.'), { status: 400 }), false);
+    }
+  }
 });
 
 const TIPOS_VALIDOS = new Set(['inundacion', 'socavon', 'bloqueo', 'deslave', 'otro']);
@@ -112,16 +143,8 @@ function leerPuntosCriticos() {
   return Array.isArray(parsed) ? parsed : [];
 }
 
-function obtenerReportesUltimas24h() {
-  const hace24h = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-  return db
-    .prepare(
-      `SELECT id, tipo, descripcion, lat, lng, foto, gravedad, verificado, fecha
-       FROM reportes
-       WHERE fecha >= ?
-       ORDER BY fecha DESC`
-    )
-    .all(hace24h);
+async function obtenerReportesUltimas24h() {
+  return db.listarReportes24h();
 }
 
 // Consulta opcional al módulo simulador de Leonel para sumar zonas inundadas a evitar
@@ -365,62 +388,60 @@ app.post('/api/ia/foto', upload.single('foto'), async (req, res) => {
 
   const tipoRaw = String(req.body.tipo || 'otro').toLowerCase().trim();
   const tipo = TIPOS_VALIDOS.has(tipoRaw) ? tipoRaw : 'otro';
+  const ext = req.file.mimetype === 'image/png' ? '.png' : req.file.mimetype === 'image/webp' ? '.webp' : '.jpg';
+  const tempPhotoPath = path.join(UPLOADS_DIR, `.analysis-${Date.now()}-${Math.round(Math.random() * 1e9)}${ext}`);
+  fs.writeFileSync(tempPhotoPath, req.file.buffer);
 
   try {
-    const resultado = await analizarFoto(req.file.path, tipo);
+    const fotoUrl = await savePhoto(req.file);
+    const resultado = await analizarFoto(tempPhotoPath, tipo);
     return res.json({
       tipo,
-      foto: `/uploads/${req.file.filename}`,
+      foto: fotoUrl,
       ...resultado
     });
   } catch (error) {
     console.error('Error en POST /api/ia/foto:', error);
     return res.status(502).json({
       tipo,
-      foto: `/uploads/${req.file.filename}`,
+      foto: null,
       verificado: false,
       gravedad: null,
       explicacion:
         'No fue posible completar el análisis automático. El reporte no fue eliminado.'
     });
+  } finally {
+    if (fs.existsSync(tempPhotoPath)) fs.unlinkSync(tempPhotoPath);
   }
 });
 
 // ==================== RUTAS DE HÉCTOR ====================
 
 // GET /api/reportes - Reportes de las últimas 24 horas
-app.get('/api/reportes', (_req, res) => {
+app.get('/api/reportes', async (_req, res, next) => {
   try {
-    const reportes = obtenerReportesUltimas24h();
+    const reportes = await obtenerReportesUltimas24h();
     res.json(reportes);
   } catch (error) {
-    console.error('Error al listar reportes:', error);
-    res.status(500).json({ error: 'No se pudieron obtener los reportes.' });
+    next(error);
   }
 });
 
 // Consulta puntual utilizada por enlaces de automatizaciones.
-app.get('/api/reportes/:id', (req, res) => {
+app.get('/api/reportes/:id', async (req, res, next) => {
   const id = Number.parseInt(req.params.id, 10);
   if (!Number.isInteger(id)) {
     return res.status(400).json({ error: 'Identificador de reporte inválido.' });
   }
 
   try {
-    const reporte = db
-      .prepare(
-        `SELECT id, tipo, descripcion, lat, lng, foto, gravedad, verificado, fecha
-         FROM reportes
-         WHERE id = ?`
-      )
-      .get(id);
+    const reporte = await db.obtenerReporte(id);
     if (!reporte) {
       return res.status(404).json({ error: 'Reporte no encontrado.' });
     }
     return res.json(reporte);
   } catch (error) {
-    console.error('Error al consultar reporte:', error);
-    return res.status(500).json({ error: 'No se pudo consultar el reporte.' });
+    return next(error);
   }
 });
 
@@ -433,28 +454,38 @@ app.post('/api/reportes', upload.single('foto'), async (req, res) => {
     const lat = Number.parseFloat(req.body.lat);
     const lng = Number.parseFloat(req.body.lng);
 
-    if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) ||
+        lat < -90 || lat > 90 || lng < -180 || lng > 180) {
       return res.status(400).json({ error: 'Latitud y longitud inválidas.' });
     }
 
-    const fotoUrl = req.file ? `/uploads/${req.file.filename}` : null;
+    let fotoUrl = null;
+    let tempPhotoPath = null;
+    if (req.file) {
+      fotoUrl = await savePhoto(req.file);
+      const ext = req.file.mimetype === 'image/png' ? '.png' : req.file.mimetype === 'image/webp' ? '.webp' : '.jpg';
+      tempPhotoPath = path.join(UPLOADS_DIR, `.analysis-${Date.now()}-${Math.round(Math.random() * 1e9)}${ext}`);
+      fs.writeFileSync(tempPhotoPath, req.file.buffer);
+    }
     const fecha = new Date().toISOString();
 
-    // Guarda el reporte inicial en SQLite
-    const insert = db
-      .prepare(
-        `INSERT INTO reportes (tipo, descripcion, lat, lng, foto, gravedad, verificado, fecha)
-         VALUES (?, ?, ?, ?, ?, NULL, 0, ?)`
-      )
-      .run(tipo, descripcion, lat, lng, fotoUrl, fecha);
-
-    const reporteId = insert.lastInsertRowid;
+    const reporteCreado = await db.crearReporte({
+      tipo,
+      descripcion,
+      lat,
+      lng,
+      foto: fotoUrl,
+      gravedad: null,
+      verificado: 0,
+      fecha
+    });
+    const reporteId = reporteCreado.id;
 
     // Llama a analizarFoto(rutaFoto, tipo) del módulo de IA (Maigua).
     let analisisIA = null;
-    if (req.file) {
+    if (tempPhotoPath) {
       try {
-        const resultadoIA = await analizarFoto(req.file.path, tipo);
+        const resultadoIA = await analizarFoto(tempPhotoPath, tipo);
         analisisIA = {
           coincide: Boolean(resultadoIA?.verificado),
           gravedad: resultadoIA?.gravedad || null,
@@ -466,9 +497,7 @@ app.post('/api/reportes', upload.single('foto'), async (req, res) => {
           : null;
         const gravedad = GRAVEDADES_VALIDAS.has(gravedadRaw) ? gravedadRaw : null;
 
-        db.prepare(
-          `UPDATE reportes SET verificado = ?, gravedad = ? WHERE id = ?`
-        ).run(verificado, gravedad, reporteId);
+        await db.actualizarAnalisis(reporteId, { verificado: Boolean(verificado), gravedad });
       } catch (errIA) {
         console.warn('Error al analizar foto con IA (continúa sin verificar):', errIA.message);
         analisisIA = {
@@ -479,13 +508,8 @@ app.post('/api/reportes', upload.single('foto'), async (req, res) => {
       }
     }
 
-    const reporte = db
-      .prepare(
-        `SELECT id, tipo, descripcion, lat, lng, foto, gravedad, verificado, fecha
-         FROM reportes
-         WHERE id = ?`
-      )
-      .get(reporteId);
+    const reporte = await db.obtenerReporte(reporteId);
+    if (tempPhotoPath && fs.existsSync(tempPhotoPath)) fs.unlinkSync(tempPhotoPath);
 
     // Emite en tiempo real a todos los clientes conectados
     const reporteConIA = analisisIA ? { ...reporte, analisis_ia: analisisIA } : reporte;
@@ -540,7 +564,8 @@ app.post('/api/ruta', async (req, res) => {
     const lat = Number.parseFloat(req.body?.origen?.lat);
     const lng = Number.parseFloat(req.body?.origen?.lng);
 
-    if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) ||
+        lat < -90 || lat > 90 || lng < -180 || lng > 180) {
       return res.status(400).json({ error: 'Se requiere origen: { lat, lng } válido.' });
     }
 
@@ -581,7 +606,7 @@ app.post('/api/ruta', async (req, res) => {
     }
 
     // Arma polígonos a evitar (cuadrados de ~80 m alrededor de reportes de las últimas 24 h y socavones críticos)
-    const reportes = obtenerReportesUltimas24h();
+    const reportes = await obtenerReportesUltimas24h();
     const poligonosReportes = reportes.map((r) => crearCuadradoEvitar(r.lat, r.lng, 80));
 
     const puntosCriticos = leerPuntosCriticos();
@@ -674,6 +699,24 @@ io.on('connection', (socket) => {
   });
 });
 
+app.use((error, _req, res, _next) => {
+  if (error instanceof multer.MulterError) {
+    return res.status(error.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({ error: error.message });
+  }
+  const status = Number(error.status) || 500;
+  console.error('Error de servidor:', error);
+  return res.status(status).json({
+    error: status >= 500 ? 'Error interno del servidor.' : error.message
+  });
+});
+
 server.listen(PORT, () => {
   console.log(`Backend RutaSegura SD corriendo en http://localhost:${PORT}`);
+});
+
+process.on('SIGTERM', async () => {
+  server.close(async () => {
+    await db.close();
+    process.exit(0);
+  });
 });
