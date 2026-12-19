@@ -99,6 +99,14 @@ function formatearDuracion(segundos) {
   return `${minutos} min a pie`;
 }
 
+function haversineKm(a, b) {
+  const rad = (g) => (g * Math.PI) / 180;
+  const dLat = rad(b.lat - a.lat);
+  const dLng = rad(b.lng - a.lng);
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLng / 2) ** 2;
+  return 12742 * Math.asin(Math.sqrt(h));
+}
+
 function formatearHora(fechaIso) {
   if (!fechaIso) return '';
   try {
@@ -111,12 +119,14 @@ function formatearHora(fechaIso) {
   }
 }
 
-// Recentra el mapa cuando se solicita ubicar al usuario
+// Recentra el mapa SOLO cuando llega una nueva lectura de GPS (no al tocar el mapa)
 function CentrarEnUbicacion({ posicion, activar }) {
   const map = useMap();
+  const ultimoActivar = useRef(0);
   useEffect(() => {
-    if (activar && posicion) {
-      map.setView([posicion.lat, posicion.lng], 15, { animate: true });
+    if (activar && activar !== ultimoActivar.current && posicion) {
+      ultimoActivar.current = activar;
+      map.setView([posicion.lat, posicion.lng], 16, { animate: true });
     }
   }, [activar, posicion, map]);
   return null;
@@ -219,28 +229,48 @@ export default function MapaRutas() {
   }, []);
 
   const pedirUbicacionGPS = useCallback(
-    (mostrarAvisoError = false) => {
+    (mostrarAvisos = false) => {
       if (!navigator.geolocation) {
-        if (mostrarAvisoError) {
-          mostrarBanner('Tu navegador no soporta GPS; usando centro de Santo Domingo.', 'info');
-        }
+        mostrarBanner('Tu navegador no soporta GPS. Toca cualquier calle del mapa para marcar tu ubicación.', 'info', 6500);
         return;
       }
+      if (mostrarAvisos) mostrarBanner('Buscando tu ubicación…', 'info', 3000);
+
+      const exito = (pos) => {
+        if (!montadoRef.current) return;
+        const nueva = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+        setUbicacion(nueva);
+        setGpsCentrado((v) => v + 1);
+        const lejos = haversineKm(nueva, CENTRO_SD) > 60;
+        if (lejos) {
+          mostrarBanner('Estás lejos de Santo Domingo: las rutas usan puntos seguros de la ciudad. Toca el mapa para elegir un origen.', 'info', 7000);
+        } else if (mostrarAvisos) {
+          const precision = Math.round(pos.coords.accuracy || 0);
+          mostrarBanner(`Ubicación actualizada${precision ? ` (±${precision} m)` : ''}`, 'info', 3500);
+        }
+      };
+
+      const fallo = (err) => {
+        if (!montadoRef.current) return;
+        const mensaje =
+          err && err.code === 1
+            ? 'Permiso de ubicación denegado. Actívalo en el candado de la barra de direcciones o toca el mapa para marcar tu ubicación.'
+            : 'No se pudo obtener tu GPS. Toca cualquier calle del mapa para marcar tu ubicación.';
+        mostrarBanner(mensaje, 'error', 7000);
+      };
+
+      // 1) GPS preciso; 2) si tarda o falla (interiores), ubicación aproximada por red/wifi.
       navigator.geolocation.getCurrentPosition(
-        (pos) => {
-          if (!montadoRef.current) return;
-          setUbicacion({
-            lat: pos.coords.latitude,
-            lng: pos.coords.longitude
+        exito,
+        (err) => {
+          if (err && err.code === 1) return fallo(err);
+          navigator.geolocation.getCurrentPosition(exito, fallo, {
+            enableHighAccuracy: false,
+            timeout: 10000,
+            maximumAge: 120000
           });
-          setGpsCentrado((v) => v + 1);
         },
-        () => {
-          if (mostrarAvisoError && montadoRef.current) {
-            mostrarBanner('No se pudo obtener tu GPS. Puedes tocar cualquier calle en el mapa.', 'info');
-          }
-        },
-        { enableHighAccuracy: true, timeout: 7000 }
+        { enableHighAccuracy: true, timeout: 8000, maximumAge: 30000 }
       );
     },
     [mostrarBanner]
